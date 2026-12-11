@@ -1,21 +1,34 @@
-# 声学台架布点试算服务 —— Docker Compose
-#   docker compose up --build        # 构建并后台启动（前台看日志用 docker compose up --build）
+# =============================================================================
+# 声学台架试算服务 —— Docker Compose
+#   docker compose up --build        # 构建并前台启动（-d 可后台）
 #   docker compose ps
 #   docker compose logs -f
 #   docker compose down
 #
-# 启动后：
+# 启动后（容器内固定监听 8080，映射到宿主 ${API_PORT:-8080}）：
 #   curl -s http://127.0.0.1:8080/healthz
+#   # 旧模态接口（兼容）
 #   curl -s -X POST http://127.0.0.1:8080/api/modes \
 #        -H 'Content-Type: application/json' \
 #        -d '{"points":[[0.25,0.25],[0.25,0.75]],"cells":32,"partition":0.5}'
+#   # 吸声棉阻尼标定：无板 ω=3 目标 0.42 -> 唯一 γ≈1.5534（N=32），设为在装值
+#   curl -s -X POST http://127.0.0.1:8080/api/calibrate \
+#        -H 'Content-Type: application/json' \
+#        -d @examples/request-calibrate-no-plate.json
+#   # 换半长板按在装值扫 ω=2 -> 1.23±0.03（全新服务未标定时 γ=0 -> >5）
+#   curl -s -X POST http://127.0.0.1:8080/api/sweep \
+#        -H 'Content-Type: application/json' \
+#        -d @examples/request-sweep-half-plate.json
+#   curl -s http://127.0.0.1:8080/api/state         # 在装阻尼（初值 0）
+#   curl -s -X POST http://127.0.0.1:8080/api/reset # 复位初值
+# =============================================================================
 
 services:
   acoustic-api:
     build:
       context: .
       dockerfile: Dockerfile
-    image: acoustic-bench-api:1.0.0
+    image: acoustic-bench-api:1.1.0
     container_name: acoustic-bench-api
     ports:
       - "${API_PORT:-8080}:8080"
@@ -25,4 +38,6 @@ services:
     # 试算服务为本地台架用途，不对外暴露；如部署到共享主机请按需加网络策略。
     # 容器内可跑验收自检（不影响服务）：
     #   docker compose exec acoustic-api /app/acoustic-bench selftest
+    #   docker compose exec acoustic-api /app/acoustic-bench harmonic-test
     #   docker compose exec acoustic-api /app/acoustic-bench rss
+    #   docker compose exec acoustic-api /app/acoustic-bench rss-harmonic

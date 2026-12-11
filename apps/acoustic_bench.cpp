@@ -16,11 +16,25 @@
 //       在全新进程内依次跑 N=32 的三种隔板工况，报告峰值 RSS，
 //       并按 ≤ 32 MiB（32768 KiB）判定退出码。
 //
+//   acoustic-bench harmonic-test
+//       谐响应/标定/扫频任务书锚点核对（γ≈1.54986 两档误差、
+//       半长板 ω=2 的 >5 → 1.23±0.03、ω=2.5 的多解/无解分类）。
+//
+//   acoustic-bench rss-harmonic
+//       N=32 标定+64 点扫频重负载下的峰值 RSS ≤ 32 MiB 闸门。
+//
+//   acoustic-bench calibrate [request.json]
+//       一次性标定（JSON 同 POST /api/calibrate），输出同构 JSON。
+//
+//   acoustic-bench sweep [request.json]
+//       一次性扫频（JSON 同 POST /api/sweep，gamma 可取请求内字段，默认 0）。
+//
 //   acoustic-bench version
 // =============================================================================
 
 #include "acoustic_solver.hpp"
 #include "api_json.hpp"
+#include "harmonic_api.hpp"
 
 #include <sys/resource.h>
 
@@ -180,6 +194,197 @@ int runRss() {
     return rss <= limitKiB ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// 谐响应 / 标定 / 扫频命令
+// ---------------------------------------------------------------------------
+
+int runCalibrateJson(int argc, char** argv) {
+    std::string body;
+    if (argc >= 3) {
+        std::ifstream f(argv[2]);
+        if (!f) { std::cerr << "无法打开请求文件: " << argv[2] << "\n"; return 2; }
+        body = readStream(f);
+    } else {
+        body = readStream(std::cin);
+    }
+    try {
+        acoustic::CalibrationRequest req = acoustic_api::parseCalibrate(body);
+        acoustic::CalibrationResult res = acoustic::calibrateDamping(req);
+        // CLI 为一次性进程，没有跨请求在装状态：唯一解即视为本次安装值。
+        double after = (res.status == acoustic::CalibrationStatus::Unique) ? res.gamma : 0.0;
+        long rss = peakRssKiB();
+        std::cout << acoustic_api::renderCalibration(
+                         req, res, 0.0, after,
+                         rss > 0 ? static_cast<double>(rss) : -1.0)
+                  << "\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "错误: " << e.what() << "\n";
+        std::cout << acoustic_api::renderError(e.what()) << "\n";
+        return 1;
+    }
+}
+
+int runSweepJson(int argc, char** argv) {
+    std::string body;
+    if (argc >= 3) {
+        std::ifstream f(argv[2]);
+        if (!f) { std::cerr << "无法打开请求文件: " << argv[2] << "\n"; return 2; }
+        body = readStream(f);
+    } else {
+        body = readStream(std::cin);
+    }
+    try {
+        acoustic::SweepRequest req = acoustic_api::parseSweep(body);
+        acoustic::SweepResult res = acoustic::sweepResponse(req);
+        long rss = peakRssKiB();
+        std::cout << acoustic_api::renderSweep(
+                         req, res, rss > 0 ? static_cast<double>(rss) : -1.0)
+                  << "\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "错误: " << e.what() << "\n";
+        std::cout << acoustic_api::renderError(e.what()) << "\n";
+        return 1;
+    }
+}
+
+/// 任务书谐响应验收锚点的库内确定性核对（与 HTTP 端到端核验互补）。
+int runHarmonicTest() {
+    std::cout << "acoustic-bench harmonic-test — " << acoustic::version() << "\n";
+    std::cout << "模型：-Δp-(ω²+iωγ)p=0，上半腔 γ；左壁下半段源；右舱 RMS\n\n";
+    std::vector<Check> checks;
+    auto add = [&](const std::string& name, bool ok, const std::string& detail) {
+        checks.push_back({name, ok, detail});
+        std::cout << (ok ? "PASS  " : "FAIL  ") << name;
+        if (!detail.empty()) std::cout << "  (" << detail << ")";
+        std::cout << "\n";
+    };
+
+    const double kRefGamma = 1.54986;
+
+    // 1) 无板 ω=3 标定 0.42：两档格距参考值的误差闸门。
+    acoustic::CalibrationRequest c16;
+    c16.cells_per_side = 16; c16.partition_length = 0.0;
+    c16.omega = 3.0; c16.target = 0.42;
+    acoustic::CalibrationResult r16 = acoustic::calibrateDamping(c16);
+    const double e16 = std::fabs(r16.gamma - kRefGamma);
+    add("no-plate w=3 t=0.42 N=16 unique",
+        r16.status == acoustic::CalibrationStatus::Unique,
+        "gamma=" + std::to_string(r16.gamma) + " roots=" +
+        std::to_string(r16.gammas.size()));
+    add("N=16 |gamma-1.54986| <= 0.018", e16 <= 0.018,
+        "err=" + std::to_string(e16));
+
+    acoustic::CalibrationRequest c32 = c16;
+    c32.cells_per_side = 32;
+    acoustic::CalibrationResult r32 = acoustic::calibrateDamping(c32);
+    const double e32 = std::fabs(r32.gamma - kRefGamma);
+    add("no-plate w=3 t=0.42 N=32 unique",
+        r32.status == acoustic::CalibrationStatus::Unique,
+        "gamma=" + std::to_string(r32.gamma));
+    add("N=32 |gamma-1.54986| <= 0.005", e32 <= 0.005,
+        "err=" + std::to_string(e32));
+    add("细格更准 (err32 < err16)", e32 < e16,
+        "err16=" + std::to_string(e16) + " err32=" + std::to_string(e32));
+    add("唯一根处压力≈目标",
+        std::fabs(r32.achieved_pressure - 0.42) < 1.0e-6,
+        "P=" + std::to_string(r32.achieved_pressure));
+
+    // 2) 32 格、在装 γ=r32.gamma，半长板扫 ω=2：初态 >5，生效后 1.23±0.03。
+    acoustic::SweepRequest sw;
+    sw.cells_per_side = 32; sw.partition_length = 0.5;
+    sw.gamma = r32.gamma; sw.omegas = {2.0};
+    acoustic::SweepResult sOn = acoustic::sweepResponse(sw);
+    const double pOn = sOn.points[0].right_rms;
+    add("half-plate N=32 w=2 @installed gamma -> 1.23±0.03",
+        std::fabs(pOn - 1.23) <= 0.03,
+        "P=" + std::to_string(pOn) + " gamma=" + std::to_string(r32.gamma));
+
+    acoustic::SweepRequest sw0 = sw;
+    sw0.gamma = 0.0;
+    acoustic::SweepResult s0 = acoustic::sweepResponse(sw0);
+    const double p0 = s0.points[0].right_rms;
+    add("half-plate N=32 w=2 initial gamma=0 -> P>5", p0 > 5.0,
+        "P=" + std::to_string(p0));
+
+    // 3) 无板 ω=2.5：0.272 多解，0.25 无解（两档分类一致）。
+    for (int N : {16, 32}) {
+        acoustic::CalibrationRequest cm;
+        cm.cells_per_side = N; cm.partition_length = 0.0;
+        cm.omega = 2.5; cm.target = 0.272;
+        acoustic::CalibrationResult rm = acoustic::calibrateDamping(cm);
+        add("no-plate w=2.5 t=0.272 N=" + std::to_string(N) + " -> multiple",
+            rm.status == acoustic::CalibrationStatus::MultipleSolutions &&
+                rm.gammas.size() >= 2,
+            "roots=" + std::to_string(rm.gammas.size()));
+
+        acoustic::CalibrationRequest cn = cm;
+        cn.target = 0.25;
+        acoustic::CalibrationResult rn = acoustic::calibrateDamping(cn);
+        add("no-plate w=2.5 t=0.25 N=" + std::to_string(N) + " -> no_solution",
+            rn.status == acoustic::CalibrationStatus::NoSolution && rn.gammas.empty(),
+            "roots=" + std::to_string(rn.gammas.size()));
+    }
+
+    // 4) 64 点扫频规模与逐点有限值。
+    acoustic::SweepRequest big;
+    big.cells_per_side = 32; big.partition_length = 0.0; big.gamma = r32.gamma;
+    for (int i = 0; i < 64; ++i) big.omegas.push_back(0.2 + 7.6 * i / 63.0);
+    acoustic::SweepResult sb = acoustic::sweepResponse(big);
+    bool finiteAll = sb.points.size() == 64;
+    for (const auto& p : sb.points)
+        if (!std::isfinite(p.right_rms) || p.right_rms <= 0.0) finiteAll = false;
+    add("sweep 64 omegas N=32 all finite positive", finiteAll,
+        "n=" + std::to_string(sb.points.size()));
+
+    long rss = peakRssKiB();
+    std::cout << "\n进程峰值 RSS: " << rss << " KiB = "
+              << std::setprecision(2) << rss / 1024.0 << " MiB\n";
+
+    int failed = 0;
+    std::cout << "\n=== 谐响应验收判定 ===\n";
+    for (const auto& c : checks) {
+        if (!c.ok) { ++failed; std::cout << "FAIL  " << c.name << "  (" << c.detail << ")\n"; }
+    }
+    if (failed == 0) {
+        std::cout << "全部 " << checks.size() << " 项谐响应验收检查通过。\n";
+        return 0;
+    }
+    std::cout << failed << " 项检查失败。\n";
+    return 1;
+}
+
+int runRssHarmonic() {
+    // 全新进程内跑最重的 N=32 标定/扫频序列，核对峰值 RSS ≤ 32 MiB。
+    acoustic::CalibrationRequest c;
+    c.cells_per_side = 32; c.partition_length = 0.0; c.omega = 3.0; c.target = 0.42;
+    acoustic::CalibrationResult r = acoustic::calibrateDamping(c);
+    std::cerr << "harmonic calib w=3 t=.42 status=" << (int)r.status
+              << " gamma=" << r.gamma << " evals=" << r.evaluations << "\n";
+
+    c.omega = 2.5; c.target = 0.272;
+    acoustic::CalibrationResult rm = acoustic::calibrateDamping(c);
+    std::cerr << "harmonic calib w=2.5 t=.272 roots=" << rm.gammas.size() << "\n";
+
+    c.target = 0.25;
+    acoustic::CalibrationResult rn = acoustic::calibrateDamping(c);
+    std::cerr << "harmonic calib w=2.5 t=.25 roots=" << rn.gammas.size() << "\n";
+
+    acoustic::SweepRequest sw;
+    sw.cells_per_side = 32; sw.partition_length = 0.5; sw.gamma = r.gamma;
+    for (int i = 0; i < 64; ++i) sw.omegas.push_back(0.2 + 7.6 * i / 63.0);
+    acoustic::SweepResult sr = acoustic::sweepResponse(sw);
+    std::cerr << "harmonic sweep n=" << sr.points.size() << "\n";
+
+    long rss = peakRssKiB();
+    const long limitKiB = 32 * 1024;
+    std::cout << "harmonic peak RSS = " << rss << " KiB (" << rss / 1024.0
+              << " MiB), limit = " << limitKiB << " KiB (32 MiB)\n";
+    if (rss < 0) { std::cerr << "无法获取 RSS\n"; return 2; }
+    return rss <= limitKiB ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -190,13 +395,22 @@ int main(int argc, char** argv) {
     }
     if (cmd == "selftest" || cmd == "--selftest" || cmd == "test")
         return runSelftest();
+    if (cmd == "harmonic-test" || cmd == "harmonic-selftest" || cmd == "harmonic")
+        return runHarmonicTest();
     if (cmd == "rss" || cmd == "--rss")
         return runRss();
+    if (cmd == "rss-harmonic" || cmd == "--rss-harmonic")
+        return runRssHarmonic();
+    if (cmd == "calibrate" || cmd == "calibration")
+        return runCalibrateJson(argc, argv);
+    if (cmd == "sweep" || cmd == "frequency-sweep")
+        return runSweepJson(argc, argv);
     if (cmd == "json" || cmd == "--json" || cmd == "solve")
         return runJson(argc, argv);
     // 未知命令：把第一个参数当作 JSON 文件/或直接走 stdin
     if (cmd.rfind("-", 0) != 0) return runJson(argc, argv);
     std::cerr << "未知子命令: " << cmd
-              << "\n可用: json [file] | selftest | rss | version\n";
+              << "\n可用: json [file] | calibrate [file] | sweep [file]"
+                 " | selftest | harmonic-test | rss | rss-harmonic | version\n";
     return 2;
 }

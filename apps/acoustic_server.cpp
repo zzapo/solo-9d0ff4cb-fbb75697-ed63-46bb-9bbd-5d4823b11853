@@ -1,18 +1,26 @@
 // =============================================================================
-// acoustic_server.cpp — 布点 API 的 HTTP 试算服务（纯 POSIX sockets + C++17）。
+// acoustic_server.cpp — 声学 API 的 HTTP 试算服务（纯 POSIX sockets + C++17）。
 //
 // 路由：
-//   GET  /healthz                 健康检查
+//   GET  /healthz                 健康检查（含在装阻尼与 RSS）
 //   GET  /                         服务说明（HTML）
 //   POST /api/modes                布点模态评估（也接受 /api/solve、/modes、
-//                                  /solve 等路径）
+//                                  /solve、/api/evaluate 等路径）
+//   POST /api/calibrate            单 ω+目标标定 γ∈[0,8]，唯一解才更新在装值
+//                                  （别名 /calibrate、/api/calibration）
+//   POST /api/sweep                按在装 γ 求 1..64 个 ω 的右舱声压
+//                                  （别名 /sweep、/api/frequency-sweep）
+//   GET  /api/state                查询在装阻尼（别名 /state 等）
+//   POST /api/reset                在装阻尼复位为初值 0（别名 /api/state/reset）
 //
-// 请求体见 src/api_json.hpp 顶部说明。监听端口由 --port/-p 或环境变量 PORT
-// 指定，默认 8080，绑定 0.0.0.0。每连接一线程，响应后关闭连接。
+// 请求体见 src/api_json.hpp 与 src/harmonic_api.hpp 顶部说明。监听端口由
+// --port/-p 或环境变量 PORT 指定，默认 8080，绑定 0.0.0.0。accept 循环串行
+// 处理连接（求解无共享状态；在装值由 mutex 保护），响应后关闭连接。
 // =============================================================================
 
 #include "acoustic_solver.hpp"
 #include "api_json.hpp"
+#include "harmonic_api.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -27,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -36,11 +45,23 @@ namespace {
 
 constexpr size_t kMaxBody = 1 << 20;  // 1 MiB 请求体上限
 
-std::string peakRssKib() {
+/// 服务端“在装阻尼”状态：/calibrate 仅在唯一解时更新，初值 0；
+/// /sweep 始终按此值计算。accept 循环串行处理连接，mutex 仅为清晰保护。
+struct InstalledState {
+    std::mutex mtx;
+    double gamma = 0.0;
+};
+InstalledState g_state;
+
+double peakRssKiBValue() {
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru) == 0)
-        return std::to_string(ru.ru_maxrss);  // Linux: KB
-    return "-1";
+        return static_cast<double>(ru.ru_maxrss);  // Linux: KB
+    return -1.0;
+}
+
+std::string peakRssKib() {
+    return std::to_string(static_cast<long>(peakRssKiBValue()));
 }
 
 std::string httpResponse(int status, const std::string& contentType,
@@ -72,27 +93,43 @@ std::string landingHtml() {
 code,pre{background:#f4f6fa;border-radius:6px}pre{padding:.8rem;overflow:auto}
 table{border-collapse:collapse}td,th{border:1px solid #ccd3e0;padding:.35rem .7rem}</style></head>
 <body>
-<h1>二维刚壁声学腔 · 麦克风布点模态评估 API</h1>
+<h1>二维刚壁声学腔 · 模态 / 吸声棉标定 / 隔板扫频 API</h1>
 <p>声速与方腔边长均为 1；刚性隔板自底边中点竖起，长度取 0、1/2 或 1；
-每边格数 16 或 32。返回最低非零角频率 ±0.01 整组模态的角频率、维数、
-求解耗时，以及全腔声压平方积分为 1 时组内声场在两个测点的最小合成幅值。</p>
-<h2>调用</h2>
+每边格数 16 或 32。上半腔 y≥1/2 铺吸声棉（阻尼 γ），方程
+−Δp−(ω²+iωγ)p=0（下半腔 γ=0），左壁下半段 −∂p/∂x=1，其余壁与隔板零通量；
+右舱声压为 x≥1/2 区域 |p|² 均值的平方根。</p>
+<h2>模态（兼容旧接口）</h2>
 <pre>curl -s -X POST http://localhost:8080/api/modes \
   -H 'Content-Type: application/json' -d '{
     "points": [[0.25,0.25],[0.25,0.75]],
-    "cells": 32,
-    "partition": 0.5
+    "cells": 32, "partition": 0.5
   }'</pre>
-<h2>验收工况（测点 (1/4,1/4)、(1/4,3/4)）</h2>
+<h2>阻尼标定 POST /api/calibrate</h2>
+<p>单个 ω（0&lt;ω≤8）与目标右舱声压；在 0≤γ≤8 内求<b>唯一</b>阻尼并设为
+在装值（服务端初值 0）。返回 <code>calibration_status</code> 为
+<code>unique</code> / <code>multiple_solutions</code> / <code>no_solution</code>；
+后两者不修改在装值，响应回显 <code>installed_gamma</code> 与全部根。</p>
+<pre>curl -s -X POST http://localhost:8080/api/calibrate \
+  -H 'Content-Type: application/json' \
+  -d '{"cells":32,"partition":0,"omega":3,"target":0.42}'</pre>
+<h2>扫频 POST /api/sweep（按在装值，1～64 个 ω）</h2>
+<pre>curl -s -X POST http://localhost:8080/api/sweep \
+  -H 'Content-Type: application/json' \
+  -d '{"cells":32,"partition":0.5,"omegas":[2]}'
+# 状态：GET /api/state；复位初值：POST /api/reset</pre>
+<h2>验收锚点</h2>
 <table>
-<tr><th>隔板</th><th>格数</th><th>最低角频率</th><th>组维数</th><th>最小幅值</th></tr>
-<tr><td>无板</td><td>16/32</td><td>≈π（偏差 ≤0.006 / ≤0.002）</td><td>2</td><td>&gt; 1</td></tr>
-<tr><td>全长</td><td>16/32</td><td>≈π（同上）</td><td>2</td><td>&lt; 0.01</td></tr>
-<tr><td>半长</td><td>32</td><td>2.00 ± 0.03</td><td>1</td><td>≈1.44</td></tr>
+<tr><th>工况</th><th>格数</th><th>结论</th></tr>
+<tr><td>无板 ω=3 标定目标 0.42</td><td>16/32</td><td>γ≈1.54986，偏差 ≤0.018 / ≤0.005，细格更准</td></tr>
+<tr><td>半长板 ω=2（在装 γ≈1.55）</td><td>32</td><td>右舱声压由 γ=0 的 &gt;5 降至 1.23±0.03</td></tr>
+<tr><td>无板 ω=2.5 标定 0.272 / 0.25</td><td>32</td><td>0.272 多解（两根）；0.25 无解；在装值保留</td></tr>
+<tr><td>模态半长板最低频率</td><td>32</td><td>2.00 ± 0.03（/api/modes 兼容）</td></tr>
 </table>
-<p>健康检查：<code>GET /healthz</code>。台架程序可链接同一 C++ 求解库
-<code>libacoustic_solver</code>（头文件 <code>acoustic_solver.hpp</code>），
-命令行自检：<code>acoustic-bench selftest</code>。</p>
+<p>健康检查：<code>GET /healthz</code>（含当前在装 γ 与 RSS）。台架程序可链接
+同一 C++ 求解库 <code>libacoustic_solver</code>（头文件
+<code>acoustic_solver.hpp</code>，含模态与谐响应两套 API），
+命令行自检：<code>acoustic-bench selftest</code>、
+<code>acoustic-bench harmonic-test</code>。</p>
 </body></html>)HTML";
 }
 
@@ -177,10 +214,17 @@ void handleConnection(int fd) {
         } else if (req.method == "GET" &&
                    (req.path == "/healthz" || req.path == "/health" ||
                     req.path == "/api/health")) {
-            std::string body =
-                "{\"ok\":true,\"status\":\"healthy\",\"service\":\"acoustic-api\","
-                "\"library\":\"" + std::string(acoustic::version()) + "\""
-                ",\"peak_rss_kib\":" + peakRssKib() + "}";
+            double gamma = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(g_state.mtx);
+                gamma = g_state.gamma;
+            }
+            std::ostringstream hb;
+            hb << "{\"ok\":true,\"status\":\"healthy\",\"service\":\"acoustic-api\","
+                  "\"library\":\"" << acoustic::version() << "\","
+                  "\"installed_gamma\":" << acoustic_api::number(gamma, 12) << ","
+                  "\"peak_rss_kib\":" << peakRssKib() << "}";
+            std::string body = hb.str();
             response = httpResponse(200, "application/json", body);
         } else if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
             response = httpResponse(200, "text/html", landingHtml());
@@ -202,10 +246,81 @@ void handleConnection(int fd) {
                       << " dim=" << gr.dimension << " w0=" << gr.lowest_frequency
                       << " solve=" << gr.solve_seconds << "s total=" << ms
                       << "ms rss=" << ru.ru_maxrss << "KB\n";
+        } else if (req.method == "POST" &&
+                   (req.path == "/api/calibrate" || req.path == "/calibrate" ||
+                    req.path == "/api/calibration" || req.path == "/api/calibrate-damping" ||
+                    req.path == "/api/damp")) {
+            acoustic::CalibrationRequest creq = acoustic_api::parseCalibrate(req.body);
+            acoustic::CalibrationResult cr = acoustic::calibrateDamping(creq);
+
+            double before = 0.0, after = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(g_state.mtx);
+                before = g_state.gamma;
+                if (cr.status == acoustic::CalibrationStatus::Unique)
+                    g_state.gamma = cr.gamma;  // 仅唯一解才设为在装值
+                after = g_state.gamma;         // 多解/无解时保持原值
+            }
+            double rssKib = peakRssKiBValue();
+            std::string body = acoustic_api::renderCalibration(
+                creq, cr, before, after, rssKib);
+            response = httpResponse(200, "application/json", body);
+            auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const char* st = acoustic_api::calibrationStatusName(cr.status);
+            std::cerr << "[acoustic-api] POST " << req.path
+                      << " N=" << creq.cells_per_side << " L=" << creq.partition_length
+                      << " w=" << creq.omega << " target=" << creq.target
+                      << " -> " << st << " roots=" << cr.gammas.size();
+            if (cr.status == acoustic::CalibrationStatus::Unique)
+                std::cerr << " gamma=" << cr.gamma << " installed=" << after;
+            std::cerr << " eval=" << cr.evaluations << " solve=" << cr.solve_seconds
+                      << "s total=" << ms << "ms rss=" << static_cast<long>(rssKib) << "KB\n";
+        } else if (req.method == "POST" &&
+                   (req.path == "/api/sweep" || req.path == "/sweep" ||
+                    req.path == "/api/frequency-sweep" || req.path == "/api/response" ||
+                    req.path == "/api/right-pressure")) {
+            acoustic::SweepRequest sreq = acoustic_api::parseSweep(req.body);
+            {
+                std::lock_guard<std::mutex> lock(g_state.mtx);
+                sreq.gamma = g_state.gamma;  // 扫频一律按当前在装值
+            }
+            acoustic::SweepResult sr = acoustic::sweepResponse(sreq);
+            double rssKib = peakRssKiBValue();
+            std::string body = acoustic_api::renderSweep(sreq, sr, rssKib);
+            response = httpResponse(200, "application/json", body);
+            auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::cerr << "[acoustic-api] POST " << req.path
+                      << " N=" << sreq.cells_per_side << " L=" << sreq.partition_length
+                      << " gamma=" << sreq.gamma << " nomega=" << sreq.omegas.size()
+                      << " solve=" << sr.solve_seconds << "s total=" << ms
+                      << "ms rss=" << static_cast<long>(rssKib) << "KB\n";
+        } else if (req.method == "GET" &&
+                   (req.path == "/api/state" || req.path == "/state" ||
+                    req.path == "/api/calibration/state" ||
+                    req.path == "/api/calibrate/state" || req.path == "/api/installed")) {
+            double gamma;
+            {
+                std::lock_guard<std::mutex> lock(g_state.mtx);
+                gamma = g_state.gamma;
+            }
+            response = httpResponse(200, "application/json",
+                                     acoustic_api::renderState(gamma, peakRssKiBValue()));
+        } else if (req.method == "POST" &&
+                   (req.path == "/api/reset" || req.path == "/api/calibration/reset" ||
+                    req.path == "/api/state/reset" || req.path == "/reset")) {
+            {
+                std::lock_guard<std::mutex> lock(g_state.mtx);
+                g_state.gamma = 0.0;  // 恢复初值
+            }
+            std::cerr << "[acoustic-api] POST " << req.path << " -> installed gamma reset to 0\n";
+            response = httpResponse(200, "application/json",
+                                   acoustic_api::renderState(0.0, peakRssKiBValue()));
         } else if (req.method == "POST") {
             response = httpResponse(404, "application/json",
                 acoustic_api::renderError("未知路径：" + req.path +
-                                          "，请使用 POST /api/modes", 404));
+                                          "，请使用 POST /api/modes、/api/calibrate 或 /api/sweep", 404));
         } else {
             response = httpResponse(405, "application/json",
                 acoustic_api::renderError("不支持的方法：" + req.method, 405));
@@ -264,7 +379,10 @@ int main(int argc, char** argv) {
 
     std::cout << "acoustic-bench API listening on 0.0.0.0:" << port
               << "  (" << acoustic::version() << ")\n"
-              << "  POST /api/modes  body: {\"points\":[[x,y],[x,y]],\"cells\":16|32,\"partition\":0|0.5|1}\n"
+              << "  POST /api/modes     body: {\"points\":[[x,y],[x,y]],\"cells\":16|32,\"partition\":0|0.5|1}\n"
+              << "  POST /api/calibrate body: {\"cells\":16|32,\"partition\":0|0.5|1,\"omega\":(0,8],\"target\":number}\n"
+              << "  POST /api/sweep     body: {\"cells\":16|32,\"partition\":0|0.5|1,\"omegas\":[1..64 x (0,8]]}\n"
+              << "  GET  /api/state      installed damping (initial 0); POST /api/reset\n"
               << std::flush;
 
     for (;;) {

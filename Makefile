@@ -21,12 +21,12 @@ LIB_SO   := $(BUILD)/libacoustic_solver.so
 BENCH    := $(BUILD)/acoustic-bench
 SERVER   := $(BUILD)/acoustic-server
 
-SOLVER_SRC := src/acoustic_solver.cpp
-SOLVER_OBJ := $(BUILD)/acoustic_solver.o
+SOLVER_SRC := src/acoustic_solver.cpp src/harmonic_solver.cpp
+SOLVER_OBJ := $(BUILD)/acoustic_solver.o $(BUILD)/harmonic_solver.o
 BENCH_OBJ  := $(BUILD)/acoustic_bench.o
 SERVER_OBJ := $(BUILD)/acoustic_server.o
 
-.PHONY: all clean test rss server lib
+.PHONY: all clean test rss rss-harmonic server lib
 
 all: lib $(BENCH) $(SERVER)
 
@@ -35,20 +35,23 @@ lib: $(LIB_A) $(LIB_SO)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(SOLVER_OBJ): $(SOLVER_SRC) include/acoustic_solver.hpp | $(BUILD)
+$(BUILD)/acoustic_solver.o: src/acoustic_solver.cpp include/acoustic_solver.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(BUILD)/harmonic_solver.o: src/harmonic_solver.cpp include/acoustic_solver.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
 
 $(LIB_A): $(SOLVER_OBJ)
-	ar rcs $@ $<
+	ar rcs $@ $^
 
 $(LIB_SO): $(SOLVER_OBJ)
-	$(CXX) $(CXXFLAGS) -shared -fPIC $< -o $@
+	$(CXX) $(CXXFLAGS) -shared -fPIC $^ -o $@
 
-$(BENCH_OBJ): apps/acoustic_bench.cpp src/api_json.hpp src/minjson.hpp \
+$(BENCH_OBJ): apps/acoustic_bench.cpp src/api_json.hpp src/harmonic_api.hpp src/minjson.hpp \
               include/acoustic_solver.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
 
-$(SERVER_OBJ): apps/acoustic_server.cpp src/api_json.hpp src/minjson.hpp \
+$(SERVER_OBJ): apps/acoustic_server.cpp src/api_json.hpp src/harmonic_api.hpp src/minjson.hpp \
                include/acoustic_solver.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
 
@@ -61,8 +64,14 @@ $(SERVER): $(SERVER_OBJ) $(LIB_A)
 test: $(BENCH)
 	./$(BENCH) selftest
 
+harmonic-test: $(BENCH)
+	./$(BENCH) harmonic-test
+
 rss: $(BENCH)
 	./$(BENCH) rss
+
+rss-harmonic: $(BENCH)
+	./$(BENCH) rss-harmonic
 
 server: $(SERVER)
 	PORT=$${PORT:-8080} ./$(SERVER)
