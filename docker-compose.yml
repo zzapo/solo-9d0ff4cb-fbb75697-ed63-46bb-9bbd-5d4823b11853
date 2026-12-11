@@ -1,0 +1,28 @@
+# 声学台架布点试算服务 —— Docker Compose
+#   docker compose up --build        # 构建并后台启动（前台看日志用 docker compose up --build）
+#   docker compose ps
+#   docker compose logs -f
+#   docker compose down
+#
+# 启动后：
+#   curl -s http://127.0.0.1:8080/healthz
+#   curl -s -X POST http://127.0.0.1:8080/api/modes \
+#        -H 'Content-Type: application/json' \
+#        -d '{"points":[[0.25,0.25],[0.25,0.75]],"cells":32,"partition":0.5}'
+
+services:
+  acoustic-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: acoustic-bench-api:1.0.0
+    container_name: acoustic-bench-api
+    ports:
+      - "${API_PORT:-8080}:8080"
+    environment:
+      - PORT=8080
+    restart: unless-stopped
+    # 试算服务为本地台架用途，不对外暴露；如部署到共享主机请按需加网络策略。
+    # 容器内可跑验收自检（不影响服务）：
+    #   docker compose exec acoustic-api /app/acoustic-bench selftest
+    #   docker compose exec acoustic-api /app/acoustic-bench rss
